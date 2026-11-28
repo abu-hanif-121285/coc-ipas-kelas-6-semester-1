@@ -434,7 +434,7 @@
         <button onclick="app.closeTeacherModal()" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-rose-600 text-xs font-bold">✕ Tutup</button>
       </div>
 
-      <!-- PASSWORD GATE (TANPA BOCORAN PASSWORD DEFAULT) -->
+      <!-- PASSWORD GATE -->
       <div id="teacherLoginBox" class="p-8 text-center max-w-md mx-auto my-auto space-y-4">
         <div class="text-4xl">🛡️</div>
         <h4 class="font-bold text-lg text-white">Autentikasi Panel Guru</h4>
@@ -542,9 +542,9 @@
 
   <script>
     // =========================================================================
-    // KODE GOOGLE APPS SCRIPT (Code.gs) - STABIL 50 SISWA & 35 PILIHAN GANDA
+    // KODE GOOGLE APPS SCRIPT (Code.gs) - RIWAYAT JAWABAN & REKAP 50 SISWA
     // =========================================================================
-    const GAS_BACKEND_SCRIPT = `// CODE.GS - VERSI STABIL 50 SISWA SERENTAK (LOCKSERVICE + CACHESERVICE)
+    const GAS_BACKEND_SCRIPT = `// CODE.GS - LENGKAP DENGAN RIWAYAT_JAWABAN & REKAP BENAR/SALAH AKURAT (50 SISWA)
 function doGet(e) { return handleRequest(e); }
 function doPost(e) { return handleRequest(e); }
 
@@ -567,9 +567,8 @@ function handleRequest(e) {
   }
 
   const lock = LockService.getScriptLock();
-  const hasLock = lock.tryLock(8000);
-  if (!hasLock) {
-    return jsonOut({ status: 'busy', message: 'Server sibuk, mencoba sinkronisasi ulang...' });
+  if (!lock.tryLock(8000)) {
+    return jsonOut({ status: 'busy', message: 'Server sedang mengantrekan data...' });
   }
 
   try {
@@ -592,7 +591,7 @@ function handleRequest(e) {
       } else if (roomStatus === 'FINISHED') {
         result = { status: 'error', message: 'Room tersebut sudah berakhir! Minta kode room baru dari Host.' };
       } else {
-        const players = upsertPlayerProgress(ss, room, params.playerId, params.name, params.avatar, 0, 0, 1, params.role || 'PLAYER');
+        const players = upsertPlayerProgress(ss, room, params.playerId, params.name, params.avatar, 0, 0, 0, 0, 1, params.role || 'PLAYER');
         cache.put('BOARD_' + room, JSON.stringify(players), 21600);
         result = { status: 'ok', roomStatus: roomStatus };
       }
@@ -603,11 +602,40 @@ function handleRequest(e) {
       cache.put('STATUS_' + room, newStatus, 21600);
       result = { status: 'ok', roomStatus: newStatus };
     }
+    else if (action === 'submitAnswerLog') {
+      const logSheet = ss.getSheetByName('RIWAYAT_JAWABAN');
+      logSheet.appendRow([
+        new Date(),
+        room || 'LOKAL',
+        params.playerId || '',
+        params.name || '',
+        Number(params.nomor || 0),
+        params.materi || '',
+        params.selected || 'KOSONG',
+        params.kunci || '',
+        params.isCorrect ? 'BENAR' : 'SALAH',
+        Number(params.ptsEarned || 0)
+      ]);
+
+      if (room && room !== 'LOKAL' && params.playerId) {
+        const players = upsertPlayerProgress(
+          ss, room, params.playerId, params.name, params.avatar,
+          Number(params.correct || 0), Number(params.wrong || 0),
+          Number(params.gameScore || 0), Number(params.asasScore || 0),
+          Number(params.currentQ || 1), params.role || 'PLAYER'
+        );
+        cache.put('BOARD_' + room, JSON.stringify(players), 21600);
+        result = { status: 'ok', players: players.slice(0, 50) };
+      } else {
+        result = { status: 'ok' };
+      }
+    }
     else if (action === 'syncProgress') {
       let players = [];
       if (params.playerId) {
         players = upsertPlayerProgress(
           ss, room, params.playerId, params.name, params.avatar,
+          Number(params.correct || 0), Number(params.wrong || 0),
           Number(params.gameScore || 0), Number(params.asasScore || 0),
           Number(params.currentQ || 1), params.role || 'PLAYER'
         );
@@ -630,8 +658,18 @@ function handleRequest(e) {
     else if (action === 'saveMatchResult') {
       const sheet = ss.getSheetByName('HASIL_PERTANDINGAN');
       const now = new Date();
-      (params.players || []).forEach((p, idx) => {
-        sheet.appendRow([now, room || 'LOKAL', idx + 1, p.name, p.correct, p.wrong, p.asasScore, p.gameScore]);
+      let finalPlayers = params.players || [];
+      if (room && room !== 'LOKAL') {
+        const dbPlayers = getRoomPlayers(ss, room);
+        if (dbPlayers.length > 0) {
+          dbPlayers.sort((a, b) => b.gameScore - a.gameScore || b.asasScore - a.asasScore);
+          finalPlayers = dbPlayers;
+        }
+      }
+      finalPlayers.forEach((p, idx) => {
+        const benar = Number(p.correct || 0);
+        const salah = Number(p.wrong !== undefined ? p.wrong : (35 - benar));
+        sheet.appendRow([now, room || 'LOKAL', idx + 1, p.name, benar, salah, Number(p.asasScore || 0), Number(p.gameScore || 0)]);
       });
       result = { status: 'ok' };
     }
@@ -649,11 +687,13 @@ function jsonOut(obj) {
 function initSheets(ss) {
   const names = ['BANK_SOAL', 'PENGATURAN', 'DATA_PEMAIN', 'HASIL_PERTANDINGAN', 'RIWAYAT_JAWABAN', 'LEADERBOARD', 'RUBRIK_URAIAN'];
   names.forEach(n => {
-    if (!ss.getSheetByName(n)) {
-      const s = ss.insertSheet(n);
+    let s = ss.getSheetByName(n);
+    if (!s) s = ss.insertSheet(n);
+    if (s.getLastRow() === 0) {
       if (n === 'PENGATURAN') s.appendRow(['KEY', 'VALUE']);
-      if (n === 'LEADERBOARD') s.appendRow(['ROOM', 'PLAYER_ID', 'NAME', 'AVATAR', 'GAME_SCORE', 'ASAS_SCORE', 'CURRENT_Q', 'ROLE', 'UPDATED_AT']);
+      if (n === 'LEADERBOARD') s.appendRow(['ROOM', 'PLAYER_ID', 'NAME', 'AVATAR', 'CORRECT', 'WRONG', 'GAME_SCORE', 'ASAS_SCORE', 'CURRENT_Q', 'ROLE', 'UPDATED_AT']);
       if (n === 'HASIL_PERTANDINGAN') s.appendRow(['WAKTU', 'ROOM', 'PERINGKAT', 'NAMA', 'BENAR', 'SALAH', 'NILAI_ASAS', 'POIN_GAME']);
+      if (n === 'RIWAYAT_JAWABAN') s.appendRow(['WAKTU', 'ROOM', 'PLAYER_ID', 'NAMA_PESERTA', 'NOMOR_SOAL', 'MATERI', 'JAWABAN_SISWA', 'KUNCI', 'STATUS', 'POIN']);
     }
   });
 }
@@ -676,8 +716,11 @@ function getSetting(ss, key) {
   return null;
 }
 
-function upsertPlayerProgress(ss, room, pid, name, avatar, gameScore, asasScore, currentQ, role) {
+function upsertPlayerProgress(ss, room, pid, name, avatar, correct, wrong, gameScore, asasScore, currentQ, role) {
   const s = ss.getSheetByName('LEADERBOARD');
+  if (s.getLastColumn() < 11) {
+    s.getRange(1, 1, 1, 11).setValues([['ROOM', 'PLAYER_ID', 'NAME', 'AVATAR', 'CORRECT', 'WRONG', 'GAME_SCORE', 'ASAS_SCORE', 'CURRENT_Q', 'ROLE', 'UPDATED_AT']]);
+  }
   const data = s.getDataRange().getValues();
   let foundRow = -1;
   const list = [];
@@ -686,18 +729,23 @@ function upsertPlayerProgress(ss, room, pid, name, avatar, gameScore, asasScore,
     if (data[i][0] === room) {
       if (data[i][1] === pid) {
         foundRow = i + 1;
-        list.push({ id: pid, name: name, avatar: avatar, gameScore: gameScore, asasScore: asasScore, currentQ: currentQ, role: role });
+        list.push({ id: pid, name: name, avatar: avatar, correct: correct, wrong: wrong, gameScore: gameScore, asasScore: asasScore, currentQ: currentQ, role: role });
       } else {
-        list.push({ id: data[i][1], name: data[i][2], avatar: data[i][3], gameScore: Number(data[i][4] || 0), asasScore: Number(data[i][5] || 0), currentQ: Number(data[i][6] || 1), role: data[i][7] || 'PLAYER' });
+        list.push({
+          id: data[i][1], name: data[i][2], avatar: data[i][3],
+          correct: Number(data[i][4] || 0), wrong: Number(data[i][5] || 0),
+          gameScore: Number(data[i][6] || 0), asasScore: Number(data[i][7] || 0),
+          currentQ: Number(data[i][8] || 1), role: data[i][9] || 'PLAYER'
+        });
       }
     }
   }
 
   if (foundRow > 0) {
-    s.getRange(foundRow, 3, 1, 7).setValues([[name, avatar, gameScore, asasScore, currentQ, role, new Date()]]);
+    s.getRange(foundRow, 3, 1, 9).setValues([[name, avatar, correct, wrong, gameScore, asasScore, currentQ, role, new Date()]]);
   } else {
-    s.appendRow([room, pid, name, avatar, gameScore, asasScore, currentQ, role, new Date()]);
-    list.push({ id: pid, name: name, avatar: avatar, gameScore: gameScore, asasScore: asasScore, currentQ: currentQ, role: role });
+    s.appendRow([room, pid, name, avatar, correct, wrong, gameScore, asasScore, currentQ, role, new Date()]);
+    list.push({ id: pid, name: name, avatar: avatar, correct: correct, wrong: wrong, gameScore: gameScore, asasScore: asasScore, currentQ: currentQ, role: role });
   }
   return list;
 }
@@ -708,7 +756,12 @@ function getRoomPlayers(ss, room) {
   const list = [];
   for (let i = 1; i < data.length; i++) {
     if (data[i][0] === room) {
-      list.push({ id: data[i][1], name: data[i][2], avatar: data[i][3], gameScore: Number(data[i][4] || 0), asasScore: Number(data[i][5] || 0), currentQ: Number(data[i][6] || 1), role: data[i][7] || 'PLAYER' });
+      list.push({
+        id: data[i][1], name: data[i][2], avatar: data[i][3],
+        correct: Number(data[i][4] || 0), wrong: Number(data[i][5] || 0),
+        gameScore: Number(data[i][6] || 0), asasScore: Number(data[i][7] || 0),
+        currentQ: Number(data[i][8] || 1), role: data[i][9] || 'PLAYER'
+      });
     }
   }
   return list;
@@ -1016,37 +1069,41 @@ function getRoomPlayers(ss, room) {
         }
       },
 
-      // Kirim skor langsung saat menjawab soal (hanya untuk player lokal ini)
-      async pushScoreNow() {
-        if (this.playMode !== 'online' || !this.roomCode) return;
-        const me = this.players.find(p => p.id === this.localPlayerId);
-        if (!me) return;
+      // Kirim log jawaban ke RIWAYAT_JAWABAN & update skor LEADERBOARD
+      async logAnswerToGAS(player, question, selectedKey, isCorrect, ptsEarned) {
         try {
           const data = await this.callGAS({
-            action: 'syncProgress',
-            room: this.roomCode,
-            playerId: me.id,
-            name: me.name,
-            avatar: me.avatar,
-            gameScore: me.gameScore,
-            asasScore: me.asasScore,
-            currentQ: me.currentQ,
+            action: 'submitAnswerLog',
+            room: this.roomCode || 'LOKAL',
+            playerId: player.id,
+            name: player.name,
+            avatar: player.avatar,
+            nomor: question.nomor,
+            materi: question.materi,
+            selected: selectedKey || 'WAKTU_HABIS',
+            kunci: question.kunci,
+            isCorrect: isCorrect,
+            ptsEarned: ptsEarned,
+            correct: player.correct,
+            wrong: player.wrong,
+            gameScore: player.gameScore,
+            asasScore: player.asasScore,
+            currentQ: player.currentQ,
             role: this.isHost ? 'HOST' : 'PLAYER'
           });
-          if (data && Array.isArray(data.players)) {
+          if (this.playMode === 'online' && data && Array.isArray(data.players)) {
             this.mergeOnlinePlayersToMatch(data.players);
             this.renderLiveLeaderboard();
           }
         } catch (e) {}
       },
 
-      // Polling ringan dengan random jitter 4.5 - 7 detik agar 50 siswa tidak bentrok
+      // Polling dengan random jitter 4.5 - 7 detik agar 50 siswa tidak bentrok
       startLobbySyncLoop() {
         if (this.syncInterval) clearInterval(this.syncInterval);
         const pollRoomState = async () => {
           if (!this.roomCode) return;
           try {
-            // Tanpa playerId -> membaca cepat dari CacheService GAS
             const data = await this.callGAS({
               action: 'syncProgress',
               room: this.roomCode
@@ -1082,8 +1139,8 @@ function getRoomPlayers(ss, room) {
               id: rp.id,
               name: rp.name,
               avatar: rp.avatar || '🦁',
-              correct: Math.round((rp.asasScore || 0) * 35 / 100),
-              wrong: 0,
+              correct: Number(rp.correct || 0),
+              wrong: Number(rp.wrong || 0),
               asasScore: Number(rp.asasScore || 0),
               gameScore: Number(rp.gameScore || 0),
               currentQ: Number(rp.currentQ || 1),
@@ -1268,10 +1325,8 @@ function getRoomPlayers(ss, room) {
 
         this.renderLiveLeaderboard();
 
-        // Langsung kirim skor terbaru ke GAS saat menjawab (untuk mode multi-perangkat)
-        if (this.playMode === 'online') {
-          this.pushScoreNow();
-        }
+        // Simpan log jawaban ke RIWAYAT_JAWABAN & perbarui LEADERBOARD
+        this.logAnswerToGAS(player, q, selectedKey, isCorrect, isCorrect ? pts : 0);
 
         const fbBox = document.getElementById('feedbackBox');
         const fbTitle = document.getElementById('feedbackTitle');
@@ -1361,9 +1416,18 @@ function getRoomPlayers(ss, room) {
           } catch (e) {}
         }
 
+        // Ambil data terakhir dari server jika mode online agar Benar/Salah semua pemain sinkron
+        if (this.playMode === 'online' && this.roomCode) {
+          try {
+            const latest = await this.callGAS({ action: 'syncProgress', room: this.roomCode });
+            if (latest && Array.isArray(latest.players)) {
+              this.mergeOnlinePlayersToMatch(latest.players);
+            }
+          } catch (e) {}
+        }
+
         const sorted = [...this.players].sort((a, b) => b.gameScore - a.gameScore || b.asasScore - a.asasScore);
 
-        // Hanya mode lokal atau HOST yang menyimpan rekap akhir ke HASIL_PERTANDINGAN agar tidak dobel 50x
         if (this.playMode === 'local' || this.isHost) {
           try {
             await this.callGAS({
@@ -1400,7 +1464,7 @@ function getRoomPlayers(ss, room) {
           <tr class="hover:bg-slate-900/60">
             <td class="py-3 px-3 font-orbitron font-bold text-amber-300">#${i + 1}</td>
             <td class="py-3 px-3 font-bold text-white">${p.avatar} ${p.name}</td>
-            <td class="py-3 px-3 text-center text-emerald-300">${p.correct} Benar / ${35 - p.correct} Salah</td>
+            <td class="py-3 px-3 text-center text-emerald-300">${p.correct} Benar / ${p.wrong} Salah</td>
             <td class="py-3 px-3 text-center font-orbitron font-bold text-cyan-300">${p.asasScore}</td>
             <td class="py-3 px-3 text-center font-orbitron font-bold text-amber-300">${p.gameScore}</td>
             <td class="py-3 px-3 text-right">
@@ -1411,7 +1475,6 @@ function getRoomPlayers(ss, room) {
           </tr>
         `).join('');
 
-        // Reset kode room lama agar sesi berikutnya memakai kode baru
         this.roomCode = '';
         this.isHost = false;
         document.getElementById('roomCodeInput').value = '';
@@ -1474,7 +1537,7 @@ function getRoomPlayers(ss, room) {
           Peringkat: idx + 1,
           Nama_Peserta: p.name,
           Jawaban_Benar: p.correct,
-          Jawaban_Salah: 35 - p.correct,
+          Jawaban_Salah: p.wrong,
           Nilai_Akademik_ASAS: p.asasScore,
           Poin_Kompetisi: p.gameScore
         }));
